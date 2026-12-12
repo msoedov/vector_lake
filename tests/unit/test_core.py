@@ -68,3 +68,32 @@ class TestEndToEnd:
         closest_vectors = index.query(vector, 4)
         assert len(closest_vectors) == 1
         assert np.array_equal(closest_vectors[0]["vector"], vector)
+
+
+class TestMetadataRoundtrip:
+    def test_heterogeneous_metadata_survives_persist(self, tmp_path):
+        from vector_lake import VectorLake
+
+        db = VectorLake(location=str(tmp_path), dimension=4, approx_shards=1)
+        v = np.ones(4)
+        metas = [{"a": 1}, {"b": "x"}, {"a": "str now", "nested": {"k": [1, 2]}}]
+        for m in metas:
+            db.add(v, metadata=m, document="")
+        db.persist()
+
+        db = VectorLake(location=str(tmp_path), dimension=4, approx_shards=1)
+        got = [r["metadata"] for r in db.query(v, n_results=3)]
+        assert sorted(map(str, got)) == sorted(map(str, metas))
+
+
+class TestPartition:
+    def test_partition_add_query_local(self, tmp_path):
+        from vector_lake.core.index import Partition
+
+        p = Partition(location=str(tmp_path), partition_key="feat", dimension=4)
+        vecs = np.random.default_rng(0).random((10, 4))
+        for i, v in enumerate(vecs):
+            p.add(v, metadata={"i": i}, document="")
+        p.persist()
+        p = Partition(location=str(tmp_path), partition_key="feat", dimension=4)
+        assert p.query(vecs[4], 1)[0]["metadata"] == {"i": 4}

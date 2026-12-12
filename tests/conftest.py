@@ -1,4 +1,5 @@
 import os
+import shutil
 from functools import partial
 
 import numpy as np
@@ -30,15 +31,50 @@ def index_factory():
     return factory_fn
 
 
-@pytest.fixture(scope="session")
-def s3_index_factory():
-    if not os.environ.get("RUN_S3_TESTS"):
-        pytest.skip(
-            "RUN_S3_TESTS is not set; skipping S3 integration tests by default."
-        )
-    pytest.importorskip("boto3")
-    os.environ.setdefault("LOCALSTACK_ENDPOINT_URL", "http://localhost:4566")
-    os.environ.setdefault("AWS_ACCESS_KEY_ID", "foo")
-    os.environ.setdefault("AWS_SECRET_ACCESS_KEY", "bar")
-    os.environ.setdefault("AWS_DEFAULT_REGION", "us-west-2")
-    return partial(factory_fn, location="s3://unittest-vector-lake")
+S3_TEST_BUCKET = "unittest-vector-lake"
+
+
+@pytest.fixture
+def s3(monkeypatch):
+    """Boto3 S3 client backed by a local mock.
+
+    By default an in-process moto mock is used. Set
+    LOCALSTACK_ENDPOINT_URL to run against a real S3-compatible server
+    (localstack, moto_server, minio).
+    """
+    boto3 = pytest.importorskip("boto3")
+    # Never let the developer's real AWS profile/credentials leak into tests.
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+    monkeypatch.setenv("AWS_SESSION_TOKEN", "testing")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    endpoint = os.environ.get("LOCALSTACK_ENDPOINT_URL")
+
+    def _wipe_local_cache():
+        for name in os.listdir("/tmp"):
+            if name.startswith(f"vector_lake_{S3_TEST_BUCKET}"):
+                shutil.rmtree(os.path.join("/tmp", name), ignore_errors=True)
+
+    _wipe_local_cache()
+    if endpoint:
+        client = boto3.client("s3", endpoint_url=endpoint)
+        try:
+            client.create_bucket(Bucket=S3_TEST_BUCKET)
+        except client.exceptions.BucketAlreadyOwnedByYou:
+            pass
+        yield client
+        for obj in client.list_objects_v2(Bucket=S3_TEST_BUCKET).get("Contents", []):
+            client.delete_object(Bucket=S3_TEST_BUCKET, Key=obj["Key"])
+    else:
+        moto = pytest.importorskip("moto")
+        with moto.mock_aws():
+            client = boto3.client("s3")
+            client.create_bucket(Bucket=S3_TEST_BUCKET)
+            yield client
+    _wipe_local_cache()
+
+
+@pytest.fixture
+def s3_index_factory(s3):
+    return partial(factory_fn, location=f"s3://{S3_TEST_BUCKET}")

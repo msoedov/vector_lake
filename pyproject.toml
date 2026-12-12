@@ -10,10 +10,10 @@ authors = [{ name = "Alexander Miasoiedov", email = "msoedov@gmail.com" }]
 maintainers = [{ name = "Alexander Miasoiedov", email = "msoedov@gmail.com" }]
 dependencies = [
     "fire>=0.7.1,<0.8.0",
-    "loguru>=0.7.3,<0.8.0",
+    "loguru>=0.7.3,<0.9.0",
     "numpy>=2.0.0,<3.0.0",
     "pandas>=3.0.0,<4.0.0",
-    "pyarrow>=23.0.0,<24.0.0",
+    "pyarrow>=23.0.0,<27.0.0",
     "pydantic>=1.10.24,<2.0.0",
     "pytz>=2025.2",
     "scikit-learn>=1.8.0,<2.0.0",
@@ -24,13 +24,14 @@ urls = { "Repository" = "https://github.com/msoedov/vector_lake" }
 s3 = ["boto3>=1.42.0,<2.0.0"]
 dev = [
     "black>=26.1.0,<27.0.0",
-    "mypy>=1.19.0,<2.0.0",
-    "httpx>=0.28.0,<0.29.0",
+    "mypy>=1.19.0,<3.0.0",
+    "httpx>=0.28.0,<0.30.0",
     "pytest>=9.0.0,<10.0.0",
     "types-requests>=2.32.0,<3.0.0",
     "pre-commit>=4.5.0,<5.0.0",
     "hypothesis>=6.151.0,<7.0.0",
-    "pytest-benchmark==4.0.0",
+    "pytest-benchmark>=5.3.1,<6.0.0",
+    "moto[s3]>=5.2.7,<6.0.0",
 ]
 
 [project.scripts]
@@ -56,10 +57,10 @@ vector_lake = "vector_lake.__main__:entrypoint"
 [tool.poetry.dependencies]
 python = "^3.11"
 fire = "^0.7.1"
-loguru = "^0.7.3"
+loguru = ">=0.7.3,<0.9.0"
 numpy = "^2.0.0"
 pandas = "^3.0.0"
-pyarrow = "^23.0.0"
+pyarrow = ">=23.0.0,<27.0.0"
 pydantic = "^1.10.24"
 pytz = "^2025.2"
 scikit-learn = "^1.8.0"
@@ -67,13 +68,14 @@ boto3 = { version = "^1.42.0", optional = true }
 
 [tool.poetry.group.dev.dependencies]
 black = "^26.1.0"
-mypy = "^1.19.0"
-httpx = "^0.28.0"
+mypy = ">=1.19.0,<3.0.0"
+httpx = ">=0.28.0,<0.30.0"
 pytest = "^9.0.0"
 types-requests = "^2.32.0"
 pre-commit = "^4.5.0"
 hypothesis = "^6.151.0"
-pytest-benchmark = "4.0.0"
+pytest-benchmark = "^5.3.1"
+moto = { version = "^5.2.7", extras = ["s3"] }
 
 [tool.poetry.extras]
 s3 = ["boto3"]

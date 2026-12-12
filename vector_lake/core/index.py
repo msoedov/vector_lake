@@ -133,7 +133,7 @@ def timer_decorator(func):
         end_time = time.time()
         elapsed_time = end_time - start_time
         logger.debug(
-            f"VPS for {func.__name__}: {1/elapsed_time:.1f} vectors per second"
+            f"VPS for {func.__name__}: {1/max(elapsed_time, 1e-9):.1f} vectors per second"
         )
         return result
 
@@ -245,6 +245,21 @@ class LazyBucket(BaseModel):
         except TypeError:
             return str(value)
 
+    @classmethod
+    def _encode_metadata(cls, metadata):
+        if isinstance(metadata, str):
+            return metadata
+        return json.dumps(cls._json_safe_attr(metadata))
+
+    @staticmethod
+    def _decode_metadata(metadata):
+        if isinstance(metadata, str):
+            try:
+                return json.loads(metadata)
+            except ValueError:
+                return metadata
+        return metadata  # legacy struct-encoded fragments
+
     def _lazy_load(self):
         if self.loaded:
             return
@@ -256,9 +271,17 @@ class LazyBucket(BaseModel):
         self.attrs = dict(self.frame.attrs)
         if list(self.frame.columns) != self.frame_schema:
             raise ValueError(f"Invalid frame_schema {self.frame.columns=}")
+        if len(self.frame):
+            # Normalise legacy struct-encoded metadata so appends stay one type.
+            self.frame["metadata"] = [
+                self._encode_metadata(self._decode_metadata(m))
+                for m in self.frame["metadata"]
+            ]
         self.loaded = True
         self.vectors = self.frame["vector"].tolist()
         self.dirty_rows = self.frame.to_dict("records")
+        for row in self.dirty_rows:
+            row["metadata"] = self._decode_metadata(row["metadata"])
         self._synced_rows = len(self.dirty_rows)
         for v in self.vectors:
             self.hnsw.add(v)
@@ -302,6 +325,11 @@ class LazyBucket(BaseModel):
             return
 
         new_frame = pd.DataFrame(new_rows, columns=self.frame_schema)
+        # Store metadata as JSON so rows with heterogeneous keys/value types
+        # round-trip unchanged (a parquet struct column would coerce them).
+        new_frame["metadata"] = [
+            self._encode_metadata(m) for m in new_frame["metadata"]
+        ]
         self.frame = pd.concat([self.frame, new_frame], ignore_index=True)
         # TODO: eval last sync time
         self.frame.attrs["last_update"] = self._json_safe_attr(
@@ -353,12 +381,17 @@ class LazyBucket(BaseModel):
 
 class S3Bucket(LazyBucket):
     remote_location: str = ""
+    s3_bucket: str = ""
+    s3_prefix: str = ""
     bytes_transferred: int = 0
     _local_storage: str = PrivateAttr("")
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self.remote_location = self.db_location.replace("s3://", "", 1)
+        self.remote_location = self.db_location.replace("s3://", "", 1).strip("/")
+        bucket, _, prefix = self.remote_location.partition("/")
+        self.s3_bucket = bucket
+        self.s3_prefix = f"{prefix}/" if prefix else ""
         self._local_storage = (
             f"/tmp/vector_lake_{self.remote_location.replace('/', '_')}"
         )
@@ -367,6 +400,10 @@ class S3Bucket(LazyBucket):
     @property
     def local_storage(self):
         return self._local_storage
+
+    @property
+    def key(self):
+        return f"{self.s3_prefix}{self.bucket_name.format(self.segment_index)}"
 
     @property
     def s3_client(self):
@@ -384,16 +421,25 @@ class S3Bucket(LazyBucket):
         logger.info(f"Loading fragment {self.key} from S3")
         try:
             client = self.s3_client
-            client.head_object(Bucket=self.remote_location, Key=self.key)
+            client.head_object(Bucket=self.s3_bucket, Key=self.key)
         except Exception as exc:  # noqa: BLE001
-            logger.info("Falling back to local fragment for %s: %s", self.key, exc)
+            status = getattr(exc, "response", {}).get("ResponseMetadata", {})
+            if status.get("HTTPStatusCode") == 404:
+                # S3 is the source of truth: a missing fragment means an empty
+                # shard, so drop any stale local copy instead of serving it.
+                if os.path.exists(self.frame_location):
+                    os.remove(self.frame_location)
+            else:
+                logger.warning(
+                    "S3 unavailable for %s, falling back to local fragment: %s",
+                    self.key,
+                    exc,
+                )
             return super()._lazy_load()
 
         logger.info("Fragment exists in S3, downloading...")
         os.makedirs(os.path.dirname(self.frame_location), exist_ok=True)
-        self.s3_client.download_file(
-            self.remote_location, self.key, Filename=self.frame_location
-        )
+        client.download_file(self.s3_bucket, self.key, Filename=self.frame_location)
         super()._lazy_load()
 
     def sync(self):
@@ -405,11 +451,9 @@ class S3Bucket(LazyBucket):
         logger.info(f"Uploading fragment {self.key} to S3")
         self.s3_client.upload_file(
             self.frame_location,
-            self.remote_location,
-            self.bucket_name.format(self.segment_index),
-            Callback=self.upload_progress_callback(
-                self.bucket_name.format(self.segment_index)
-            ),
+            self.s3_bucket,
+            self.key,
+            Callback=self.upload_progress_callback(self.key),
         )
         self.dirty = False
 
@@ -417,10 +461,7 @@ class S3Bucket(LazyBucket):
         def upload_progress_callback(bytes_transferred):
             self.bytes_transferred += bytes_transferred
             logger.debug(
-                "\r{}: {} bytes have been transferred".format(
-                    key, self.bytes_transferred
-                ),
-                end="",
+                "%s: %s bytes have been transferred", key, self.bytes_transferred
             )
 
         return upload_progress_callback
@@ -432,7 +473,7 @@ class S3Bucket(LazyBucket):
         try:
             logger.info(f"Deleting fragment {self.key} from S3")
             self.s3_client.delete_object(
-                Bucket=self.remote_location,
+                Bucket=self.s3_bucket,
                 Key=self.key,
             )
         except Exception:
@@ -530,7 +571,7 @@ class Index(BaseModel):
         ts = time.time()
         for shard in self.adjacent_routing(vector, num_probes=num_probes):
             te = time.time() - ts
-            logger.debug(f"adjacent routing took vps{1/te:.1f}")
+            logger.debug(f"adjacent routing took vps{1/max(te, 1e-9):.1f}")
             shard._lazy_load()
 
             closest_indices_d = shard.search(vector, k=k)
@@ -628,3 +669,9 @@ class Partition(VectorLake):
         self.buckets = [
             bucket_cls(segment_index=self.partition_key, db_location=self.location)
         ]
+
+    def vector_router(self, vector) -> int:
+        return 0
+
+    def adjacent_routing(self, vector, num_probes: int = 1):
+        yield self.buckets[0]
