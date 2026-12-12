@@ -5,6 +5,8 @@ import json
 import logging
 import math
 import os
+import re
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -29,6 +31,10 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
+
+# boto3.client() on the default session is not thread-safe; clients are.
+_s3_client_lock = threading.Lock()
+MAX_PARALLEL_LOADS = 16
 
 
 class LSH:
@@ -73,6 +79,25 @@ class LSH:
                 neighbor = hash_val ^ (1 << i)
                 neighbors.append(neighbor)
         return neighbors
+
+    def probe_sequence(self, vector, n_probes: int) -> list[int]:
+        """Return up to ``n_probes`` bucket ids, most promising first.
+
+        Query-directed multi-probe LSH: a bucket's cost is the summed
+        |projection| of the hyperplanes on which it differs from the query's
+        own bucket, i.e. how far the query is from crossing into it.
+        """
+        projections = self.hyperplanes @ vector
+        n_probes = max(1, min(n_probes, self.max_partitions))
+        home = self._hash(vector)
+        if n_probes == 1:
+            return [home]
+        bit_values = 1 << np.arange(self.num_hashes, dtype=np.int64)
+        buckets = np.arange(self.max_partitions, dtype=np.int64)
+        flipped = ((buckets[:, None] ^ home) & bit_values) != 0
+        cost = flipped @ np.abs(projections)
+        order = np.argsort(cost, kind="stable")[:n_probes]
+        return [int(b) for b in order]
 
     def insert(self, vector, label):
         """Inserts a vector into the LSH structure.
@@ -208,14 +233,23 @@ class LazyBucket(BaseModel):
     vectors: list = Field(default_factory=list)
     dirty_rows: list = Field(default_factory=list)
     hnsw: Any = None
+    # Exact (brute-force, vectorised) search is the default: it is exact and,
+    # for shards up to a few hundred thousand rows, faster than the pure
+    # Python HNSW graph, which also has to be rebuilt on every load.
+    # Set use_hnsw=True to search large shards approximately instead.
+    use_hnsw: bool = False
     attrs: dict[str, Any] = Field(default_factory=dict)
     _synced_rows: int = PrivateAttr(0)
+    _matrix: Any = PrivateAttr(None)
+    # Set when rows were removed or changed: the next sync rewrites the shard
+    # instead of appending to it.
+    _rewrite: bool = PrivateAttr(False)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        # m0=16 for better graph connectivity, ef=50 for better search recall
-        self.hnsw = HNSW("cosine", m0=16, ef=50)
         self._synced_rows = 0
+        self._matrix = None
+        self._rewrite = False
 
     def __repr__(self):
         return f"<{self.__class__.__name__}({self.segment_index=} {len(self.vectors)=} {self.dirty=} {self.loaded=} )>"
@@ -283,13 +317,14 @@ class LazyBucket(BaseModel):
         for row in self.dirty_rows:
             row["metadata"] = self._decode_metadata(row["metadata"])
         self._synced_rows = len(self.dirty_rows)
-        for v in self.vectors:
-            self.hnsw.add(v)
+        self._matrix = None
+        self.hnsw = None
+        self._rewrite = False
 
     def append(self, vector: np.ndarray, **attrs):
         if not self.loaded:
             self._lazy_load()
-        uid = uuid.uuid1().urn
+        uid = attrs.get("id") or uuid.uuid1().urn
         vector = np.asarray(vector)
         document = {
             "id": uid,
@@ -302,22 +337,116 @@ class LazyBucket(BaseModel):
         self.dirty_rows.append(document)
         self.dirty = True
         self.vectors.append(vector)
-        self.hnsw.add(vector)
+        if self.hnsw is not None:
+            self.hnsw.add(vector)
         return uid
 
-    def search(self, vector: np.ndarray, k: int = 4, ef: int | None = None):
+    def _normalised_matrix(self):
+        """Unit-normalised float32 matrix of all vectors, grown incrementally."""
+        have = 0 if self._matrix is None else len(self._matrix)
+        if have < len(self.vectors):
+            new = np.asarray(np.stack(self.vectors[have:]), dtype=np.float32)
+            norms = np.linalg.norm(new, axis=1, keepdims=True)
+            new = new / np.where(norms == 0, 1, norms)
+            self._matrix = (
+                new if self._matrix is None else np.vstack([self._matrix, new])
+            )
+        return self._matrix
+
+    def remove(self, predicate) -> int:
+        """Remove rows for which ``predicate(row)`` is true; return how many."""
         self._lazy_load()
-        try:
-            # Use higher ef for better recall; default to max(50, 2*k)
-            search_ef = ef if ef is not None else max(50, 2 * k)
-            results = self.hnsw.search(vector, k, ef=search_ef)
-        except ValueError:  # Empty graph
+        keep = [i for i, row in enumerate(self.dirty_rows) if not predicate(row)]
+        removed = len(self.dirty_rows) - len(keep)
+        if removed:
+            self.dirty_rows = [self.dirty_rows[i] for i in keep]
+            self.vectors = [self.vectors[i] for i in keep]
+            self._matrix = None
+            self.hnsw = None
+            self._rewrite = True
+            self.dirty = True
+        return removed
+
+    def update(self, predicate, fn) -> int:
+        """Apply ``fn(row)`` in place to rows matching ``predicate``; return how many.
+
+        ``fn`` may change ``metadata`` and ``document``; ``vector`` and ``id``
+        must stay as they are.
+        """
+        self._lazy_load()
+        changed = 0
+        for row in self.dirty_rows:
+            if predicate(row):
+                fn(row)
+                changed += 1
+        if changed:
+            self._rewrite = True
+            self.dirty = True
+        return changed
+
+    def search(
+        self,
+        vector: np.ndarray,
+        k: int = 4,
+        ef: int | None = None,
+        where=None,
+    ):
+        """Return up to ``k`` ``(row_index, cosine_distance)`` pairs, nearest first.
+
+        ``where`` is an optional ``predicate(row) -> bool``; only matching rows
+        are returned. Filtered searches are always exact.
+        """
+        self._lazy_load()
+        if not self.vectors:
             return []
-        return results
+        if where is not None:
+            mask = np.fromiter(
+                (bool(where(row)) for row in self.dirty_rows),
+                dtype=bool,
+                count=len(self.dirty_rows),
+            )
+            if not mask.any():
+                return []
+            matrix = self._normalised_matrix()
+            q = np.asarray(vector, dtype=np.float32)
+            q_norm = np.linalg.norm(q)
+            sims = matrix @ (q / q_norm if q_norm else q)
+            candidates = np.flatnonzero(mask)
+            k = min(k, len(candidates))
+            sub = sims[candidates]
+            top = np.argpartition(-sub, k - 1)[:k]
+            top = top[np.argsort(-sub[top], kind="stable")]
+            return [(int(candidates[i]), float(1.0 - sub[i])) for i in top]
+        if self.use_hnsw:
+            if self.hnsw is None:
+                self.hnsw = HNSW("cosine", m0=16, ef=50)
+                for v in self.vectors:
+                    self.hnsw.add(v)
+            search_ef = ef if ef is not None else max(50, 2 * k)
+            return self.hnsw.search(vector, k, ef=search_ef)
+        matrix = self._normalised_matrix()
+        q = np.asarray(vector, dtype=np.float32)
+        q_norm = np.linalg.norm(q)
+        sims = matrix @ (q / q_norm if q_norm else q)
+        k = min(k, len(sims))
+        top = np.argpartition(-sims, k - 1)[:k]
+        top = top[np.argsort(-sims[top], kind="stable")]
+        return [(int(i), float(1.0 - sims[i])) for i in top]
 
     def sync(self, **attrs):
         if not self.dirty:
             return
+
+        if self._rewrite:
+            if not self.dirty_rows:
+                self.frame = pd.DataFrame(columns=self.frame_schema)
+                self._remove_stored()
+                self._synced_rows = 0
+                self._rewrite = False
+                self.dirty = False
+                return
+            self.frame = pd.DataFrame(columns=self.frame_schema)
+            self._synced_rows = 0
 
         new_rows = self.dirty_rows[self._synced_rows :]
         if not new_rows:
@@ -345,7 +474,12 @@ class LazyBucket(BaseModel):
         os.makedirs(self.db_location, exist_ok=True)
         self.frame.to_parquet(self.frame_location, compression="gzip")
         self._synced_rows = len(self.dirty_rows)
+        self._rewrite = False
         self.dirty = False
+
+    def _remove_stored(self):
+        """Remove the stored shard after its last row was deleted."""
+        self.delete()
 
     def delete(self):
         """This function deletes a file if it exists at a specified location.
@@ -385,6 +519,7 @@ class S3Bucket(LazyBucket):
     s3_prefix: str = ""
     bytes_transferred: int = 0
     _local_storage: str = PrivateAttr("")
+    _client: Any = PrivateAttr(None)
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -411,17 +546,21 @@ class S3Bucket(LazyBucket):
             raise RuntimeError(
                 "boto3 is not installed; install the s3 extra to enable remote storage."
             )
-        return boto3.client(
-            "s3", endpoint_url=os.environ.get("LOCALSTACK_ENDPOINT_URL")
-        )
+        if self._client is None:
+            with _s3_client_lock:
+                self._client = boto3.client(
+                    "s3", endpoint_url=os.environ.get("LOCALSTACK_ENDPOINT_URL")
+                )
+        return self._client
 
     def _lazy_load(self):
         if self.loaded:
             return
         logger.info(f"Loading fragment {self.key} from S3")
+        client = self.s3_client
+        os.makedirs(os.path.dirname(self.frame_location), exist_ok=True)
         try:
-            client = self.s3_client
-            client.head_object(Bucket=self.s3_bucket, Key=self.key)
+            client.download_file(self.s3_bucket, self.key, Filename=self.frame_location)
         except Exception as exc:  # noqa: BLE001
             status = getattr(exc, "response", {}).get("ResponseMetadata", {})
             if status.get("HTTPStatusCode") == 404:
@@ -435,11 +574,6 @@ class S3Bucket(LazyBucket):
                     self.key,
                     exc,
                 )
-            return super()._lazy_load()
-
-        logger.info("Fragment exists in S3, downloading...")
-        os.makedirs(os.path.dirname(self.frame_location), exist_ok=True)
-        client.download_file(self.s3_bucket, self.key, Filename=self.frame_location)
         super()._lazy_load()
 
     def sync(self):
@@ -469,6 +603,10 @@ class S3Bucket(LazyBucket):
     def delete_local(self):
         super().delete()
 
+    def _remove_stored(self):
+        super().delete()
+        self.delete_remote()
+
     def delete_remote(self):
         try:
             logger.info(f"Deleting fragment {self.key} from S3")
@@ -482,6 +620,42 @@ class S3Bucket(LazyBucket):
     def delete(self):
         super().delete()
         self.delete_remote()
+
+
+def _as_predicate(where):
+    """Turn a ``where`` argument into ``predicate(row) -> bool`` (or ``None``).
+
+    A dict matches rows whose metadata has every given key with an equal value.
+    """
+    if where is None or callable(where):
+        return where
+    if isinstance(where, dict):
+        expected = dict(where)
+
+        def matches(row) -> bool:
+            metadata = row.get("metadata")
+            if not isinstance(metadata, dict):
+                return False
+            return all(k in metadata and metadata[k] == v for k, v in expected.items())
+
+        return matches
+    raise TypeError("where must be a dict of metadata values or a callable")
+
+
+def _model_fields(cls) -> set[str]:
+    fields = getattr(cls, "model_fields", None)  # pydantic 2
+    if fields is None:
+        fields = cls.__fields__  # pydantic 1
+    return set(fields)
+
+
+def _reject_unknown_kwargs(cls, kwargs):
+    """Fail loudly on typos (pydantic silently ignores unknown fields)."""
+    unknown = set(kwargs) - _model_fields(cls)
+    if unknown:
+        raise TypeError(
+            f"{cls.__name__}() got unexpected argument(s): {', '.join(sorted(unknown))}"
+        )
 
 
 class Index(BaseModel):
@@ -502,18 +676,44 @@ class Index(BaseModel):
     W: list | None = None
     nn_mapping: Any | None = None
     lsh: Any | None = None
+    # Shards searched per query. None = adaptive: enough probes to cover
+    # roughly a quarter of the shards (at least 8). Higher = better recall,
+    # more shards loaded (and, on S3, downloaded) per query.
+    n_probes: int | None = None
+    use_hnsw: bool = False
 
     def __init__(self, *args, **kwargs):
+        _reject_unknown_kwargs(type(self), kwargs)
         super().__init__(*args, **kwargs)
+        if self.dimension <= 0:
+            raise ValueError("dimension must be a positive integer")
+        if self.approx_shards < 1:
+            raise ValueError("approx_shards must be >= 1")
 
         router = self
         router.lsh = LSH(self.dimension, int(math.log(self.approx_shards, 2) + 0.5))
         router.num_shards = router.lsh.max_partitions
         bucket_cls = S3Bucket if router.location.startswith("s3://") else LazyBucket
         self.buckets = [
-            bucket_cls(segment_index=str(_), db_location=self.location)
+            bucket_cls(
+                segment_index=str(_), db_location=self.location, use_hnsw=self.use_hnsw
+            )
             for _ in range(router.num_shards)
         ]
+
+    def _as_vector(self, vector) -> np.ndarray:
+        vector = np.asarray(vector, dtype=float)
+        if vector.shape != (self.dimension,):
+            raise ValueError(
+                f"expected a vector of shape ({self.dimension},), got {vector.shape}"
+            )
+        return vector
+
+    @property
+    def effective_probes(self) -> int:
+        if self.n_probes is not None:
+            return self.n_probes
+        return max(8, self.num_shards // 4)
 
     def update_max_node(self, index, diff, vector):
         if self.max_node[index] is None:
@@ -540,74 +740,89 @@ class Index(BaseModel):
         closest_index = self.lsh.route(vector)
         return closest_index
 
-    def adjacent_routing(self, vector, num_probes: int = 1):
-        """Route to buckets using multi-probe LSH.
-
-        num_probes: 1 = exact bucket only, 2+ = also search neighbors
-        """
-        closest_index = self.lsh.route(vector)
-        yield self.buckets[closest_index]
-        # Multi-probe: also search neighboring buckets
-        if num_probes > 1:
-            for neighbor_idx in self.lsh.neighbors(closest_index, max_distance=1):
-                if neighbor_idx != closest_index and neighbor_idx < len(self.buckets):
-                    yield self.buckets[neighbor_idx]
+    def adjacent_routing(self, vector, num_probes: int | None = None):
+        """Yield the buckets to search, most promising first (multi-probe LSH)."""
+        if num_probes is None:
+            num_probes = self.effective_probes
+        for idx in self.lsh.probe_sequence(vector, num_probes):
+            yield self.buckets[idx]
 
     def __repr__(self):
         return f"<Index({self.location=}, {self.metric_function=}, {self.max_cache_mb}, {self.num_shards=})>"
 
     def add(self, embedding, **attrs):
+        embedding = self._as_vector(embedding)
         shard_index = self.vector_router(embedding)
         self.buckets[shard_index].append(embedding, **attrs)
         return shard_index
 
+    @staticmethod
+    def _load_all(shards):
+        unloaded = [s for s in shards if not s.loaded]
+        if len(unloaded) > 1:
+            # Loading is I/O bound (S3 downloads, parquet reads): do it in parallel.
+            with ThreadPoolExecutor(min(MAX_PARALLEL_LOADS, len(unloaded))) as pool:
+                list(pool.map(lambda s: s._lazy_load(), unloaded))
+
     @timer_decorator
-    def _query(self, vector, k: int = 4, num_probes: int = 2) -> list:
+    def _search(self, vector, k: int = 4, num_probes: int | None = None, where=None):
+        """Return ``(vectors, rows, distances)`` for the ``k`` nearest rows.
+
+        With ``where``, only rows matching it are returned; if the probed
+        shards hold fewer than ``k`` matches, the remaining shards are searched
+        too, so a selective filter still finds its rows.
+        """
         results = []
         computed_distances = []
         rows = []
-        if not isinstance(vector, np.ndarray):
-            vector = np.asarray(vector)
-        ts = time.time()
-        for shard in self.adjacent_routing(vector, num_probes=num_probes):
-            te = time.time() - ts
-            logger.debug(f"adjacent routing took vps{1/max(te, 1e-9):.1f}")
-            shard._lazy_load()
-
-            closest_indices_d = shard.search(vector, k=k)
-            if not closest_indices_d:
-                continue
-            # Unpack indices and distances in one pass
-            closest_indices = [idx for idx, _ in closest_indices_d]
-            shard_rows = shard.dirty_rows
-            shard_vectors = shard.vectors
-
-            # Collect rows, vectors, and distances in same order
-            for idx in closest_indices:
-                rows.append(shard_rows[idx])
-                results.append(shard_vectors[idx])
-            computed_distances.extend(d for _, d in closest_indices_d)
-            logger.debug("next shard")
+        vector = self._as_vector(vector)
+        where = _as_predicate(where)
+        shards = list(self.adjacent_routing(vector, num_probes=num_probes))
+        batches = [shards]
+        if where is not None and len(shards) < len(self.buckets):
+            seen = {id(s) for s in shards}
+            batches.append([b for b in self.buckets if id(b) not in seen])
+        for batch in batches:
+            if where is not None and len(rows) >= k:
+                break
+            self._load_all(batch)
+            for shard in batch:
+                closest_indices_d = shard.search(vector, k=k, where=where)
+                for idx, distance in closest_indices_d:
+                    rows.append(shard.dirty_rows[idx])
+                    results.append(shard.vectors[idx])
+                    computed_distances.append(distance)
 
         if not results:
-            return [], []
+            return [], [], []
 
-        # Use numpy argsort for efficient sorting
         distances_arr = np.array(computed_distances)
-        sort_indices = np.argsort(distances_arr)[:k]
+        sort_indices = np.argsort(distances_arr, kind="stable")[:k]
 
         sorted_vectors = [results[i] for i in sort_indices]
         sorted_rows = [rows[i] for i in sort_indices]
-        return sorted_vectors, sorted_rows
+        return (
+            sorted_vectors,
+            sorted_rows,
+            [float(distances_arr[i]) for i in sort_indices],
+        )
+
+    def _query(self, vector, k: int = 4, num_probes: int | None = None):
+        vectors, rows, _ = self._search(vector, k, num_probes)
+        return vectors, rows
 
     def query(self, vector, k: int = 4) -> list:
         vectors, rows = self._query(vector, k)
         return vectors
 
     def persist(self):
-        for bucket in self.buckets:
-            if bucket.dirty:
+        dirty = [b for b in self.buckets if b.dirty]
+        if len(dirty) <= 1:
+            for bucket in dirty:
                 bucket.sync()
+            return
+        with ThreadPoolExecutor(min(MAX_PARALLEL_LOADS, len(dirty))) as pool:
+            list(pool.map(lambda b: b.sync(), dirty))
 
     def delete(self):
         """This function deletes all items in each bucket of a given object."""
@@ -626,6 +841,33 @@ class Index(BaseModel):
         for bucket in self.buckets:
             bucket.delete_remote()
 
+    def rows(self, where=None):
+        """Yield every stored row (optionally only those matching ``where``).
+
+        Loads all shards.
+        """
+        where = _as_predicate(where)
+        self._load_all(self.buckets)
+        for bucket in self.buckets:
+            for row in bucket.dirty_rows:
+                if where is None or where(row):
+                    yield row
+
+    def delete_where(self, where) -> int:
+        """Delete rows matching ``where``; return how many. Call :meth:`persist` to save."""
+        where = _as_predicate(where)
+        self._load_all(self.buckets)
+        return sum(bucket.remove(where) for bucket in self.buckets)
+
+    def update_where(self, where, fn) -> int:
+        """Apply ``fn(row)`` to rows matching ``where``; return how many.
+
+        Call :meth:`persist` to save.
+        """
+        where = _as_predicate(where)
+        self._load_all(self.buckets)
+        return sum(bucket.update(where, fn) for bucket in self.buckets)
+
     @timer_decorator
     def load_local(self):
         for bucket in self.buckets:
@@ -633,14 +875,17 @@ class Index(BaseModel):
 
 
 class VectorLake(Index):
-    def add(self, embedding: list, metadata: dict, document: str):
-        if not metadata:
-            # metadata can not be empty
-            metadata = {"id": "1"}
-
+    def add(
+        self,
+        embedding: list,
+        metadata: dict | None = None,
+        document: str = "",
+        id: str | None = None,
+    ):
+        embedding = self._as_vector(embedding)
         shard_index = self.vector_router(embedding)
         uid = self.buckets[shard_index].append(
-            embedding, metadata=metadata, document=document
+            embedding, metadata=metadata or {}, document=document, id=id
         )
         return uid
 
@@ -648,9 +893,34 @@ class VectorLake(Index):
         self,
         query_embeddings: list,
         n_results: int = 4,
+        n_probes: int | None = None,
+        where=None,
     ):
-        vectors, rows = super()._query(query_embeddings, k=n_results)
+        """Return the ``n_results`` nearest rows (dicts), nearest first.
+
+        ``where`` filters rows: a dict of metadata values that must match
+        exactly, or a ``predicate(row) -> bool``.
+        """
+        _, rows, _ = self._search(
+            query_embeddings, k=n_results, num_probes=n_probes, where=where
+        )
         return rows
+
+    def query_with_scores(
+        self,
+        query_embeddings: list,
+        n_results: int = 4,
+        n_probes: int | None = None,
+        where=None,
+    ) -> list[tuple[dict, float]]:
+        """Like :meth:`query` but returns ``(row, cosine_distance)`` pairs."""
+        _, rows, distances = self._search(
+            query_embeddings, k=n_results, num_probes=n_probes, where=where
+        )
+        return list(zip(rows, distances))
+
+
+PARTITION_KEY_RE = re.compile(r"^[A-Za-z0-9_=-][A-Za-z0-9._=-]*$")
 
 
 class Partition(VectorLake):
@@ -658,7 +928,13 @@ class Partition(VectorLake):
     partition_key: str = "partition"
 
     def __init__(self, *args, **kwargs):
+        _reject_unknown_kwargs(type(self), kwargs)
         BaseModel.__init__(self, *args, **kwargs)
+        if not PARTITION_KEY_RE.match(self.partition_key):
+            raise ValueError(
+                f"invalid partition_key {self.partition_key!r}: use letters, digits, "
+                "'_', '-', '=' or '.' (no path separators, not starting with '.')"
+            )
 
         router = self
         router.granularity = []
@@ -667,11 +943,15 @@ class Partition(VectorLake):
         router.max_node = [None]
         bucket_cls = S3Bucket if router.location.startswith("s3://") else LazyBucket
         self.buckets = [
-            bucket_cls(segment_index=self.partition_key, db_location=self.location)
+            bucket_cls(
+                segment_index=self.partition_key,
+                db_location=self.location,
+                use_hnsw=self.use_hnsw,
+            )
         ]
 
     def vector_router(self, vector) -> int:
         return 0
 
-    def adjacent_routing(self, vector, num_probes: int = 1):
+    def adjacent_routing(self, vector, num_probes: int | None = None):
         yield self.buckets[0]

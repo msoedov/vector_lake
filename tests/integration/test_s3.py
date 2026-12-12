@@ -133,3 +133,18 @@ class TestS3Integration:
         with pytest.raises(Exception, match="NoSuchBucket|does not exist"):
             db.persist()
         shutil.rmtree("/tmp/vector_lake_no-such-bucket", ignore_errors=True)
+
+    def test_delete_where_rewrites_and_removes_remote(self, s3, embeddings):
+        db = VectorLake(location=LOCATION, dimension=8, approx_shards=4)
+        for i, e in enumerate(embeddings[:40]):
+            db.add(e, metadata={"i": i}, document="")
+        db.persist()
+        db.delete_where(lambda r: r["metadata"]["i"] >= 20)
+        db.persist()
+        drop_local_cache()
+        db = VectorLake(location=LOCATION, dimension=8, approx_shards=4)
+        assert sorted(r["metadata"]["i"] for r in db.rows()) == list(range(20))
+
+        db.delete_where(lambda r: True)
+        db.persist()
+        assert s3_keys(s3) == []

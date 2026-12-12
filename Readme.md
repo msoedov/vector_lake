@@ -78,7 +78,7 @@ if __name__ == "__main__":
         db.add(em, metadata={}, document="some document")
     db.persist()
 
-    db = Partition(location="s3://vector-lake", key="feature", dimension=5)
+    db = Partition(location="s3://vector-lake", partition_key="feature", dimension=5)
     # re-init test
     db.buckets
     db.query([0.56325391, 0.1500543, 0.88579166, 0.73536349, 0.7719873])
@@ -108,36 +108,61 @@ db.query([0.56325391, 0.1500543, 0.88579166, 0.73536349, 0.7719873])
 
 ## Langchain Retrieval
 
+Install the extra: `pip install "vector_lake[langchain]"` (plus any embedding provider, e.g. `langchain-huggingface`).
+
 ```python
-from langchain.document_loaders import TextLoader
-from langchain.embeddings.sentence_transformer import SentenceTransformerEmbeddings
-from langchain.text_splitter import CharacterTextSplitter
+from langchain_community.document_loaders import TextLoader
+from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_text_splitters import CharacterTextSplitter
 from vector_lake.langchain import VectorLakeStore
 
-loader = TextLoader("Readme.md")
-documents = loader.load()
+documents = TextLoader("README.md").load()
+docs = CharacterTextSplitter(chunk_size=100, chunk_overlap=0).split_documents(documents)
 
-# split it into chunks
-text_splitter = CharacterTextSplitter(chunk_size=100, chunk_overlap=0)
-docs = text_splitter.split_documents(documents)
-
-# create the open-source embedding function
-embedding = SentenceTransformerEmbeddings(model_name="all-MiniLM-L6-v2")
+embedding = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
 db = VectorLakeStore.from_documents(documents=docs, embedding=embedding)
 
-query = "What is Vector Lake?"
-docs = db.similarity_search(query)
-
-# print results
+docs = db.similarity_search("What is Vector Lake?")
 print(docs[0].page_content)
 
+# also: similarity_search_with_score, max_marginal_relevance_search, as_retriever()
+```
+
+## Agno Knowledge
+
+Install the extra: `pip install "vector_lake[agno]"`.
+
+```python
+from agno.agent import Agent
+from agno.knowledge.knowledge import Knowledge
+from vector_lake.agno import VectorLakeDb
+
+vector_db = VectorLakeDb(location="s3://my-bucket/knowledge")  # or a local directory
+knowledge = Knowledge(vector_db=vector_db)
+knowledge.insert(url="https://docs.agno.com/introduction.md")
+
+agent = Agent(knowledge=knowledge, search_knowledge=True)
+agent.print_response("What is Agno?")
+```
+
+`VectorLakeDb` supports insert/upsert, metadata filters (dicts or `agno.filters` expressions),
+per-`user_id` scoping, `similarity_threshold`, and all of Agno's delete operations.
+The embedder defaults to `OpenAIEmbedder`; pass `embedder=` to use another.
+
+## Filtering and deleting rows
+
+```python
+db.query(vec, n_results=5, where={"lang": "en"})            # exact metadata match
+db.query(vec, where=lambda row: row["metadata"]["year"] > 2020)
+db.delete_where({"source": "old.pdf"}); db.persist()
+db.update_where({"id": 1}, lambda row: row["metadata"].update(tag="x")); db.persist()
 ```
 
 ## Why VectorLake?
 
 VectorLake gives you the functionality of a simple, resilient vector database, but with very easy setup and low operational overhead. With it you've got a lightweight and reliable distributed vector store.
 
-VectorLake leverages Hierarchical Navigable Small World (HNSW) for data partitioning across all vector data shards. This ensures that each modification to the system aligns with vector distance. You can learn more about the design here.
+VectorLake routes vectors to shards with random-hyperplane LSH, so similar vectors land in the same shard. A query probes the most promising shards (multi-probe LSH, tunable via `n_probes`) and searches each one exactly with vectorised cosine similarity; pass `use_hnsw=True` to search large shards approximately with HNSW instead. You can learn more about the design here.
 
 ### Limitations
 
