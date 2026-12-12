@@ -129,7 +129,8 @@ class VectorLakeDb(VectorDb):
         embedder: Agno embedder; defaults to ``OpenAIEmbedder``.
         dimension: Vector size; defaults to ``embedder.dimensions``.
         approx_shards: Number of shards (rounded to a power of two).
-        **lake_options: Passed to :class:`VectorLake` (``n_probes``, ``use_hnsw``...).
+        **lake_options: Passed to :class:`VectorLake` (``use_hnsw``...). Search is
+            exact over all shards unless ``n_probes`` is given.
 
     Rows written with a ``user_id`` belong to that user: searches with that
     ``user_id`` see them plus the shared rows (written with ``user_id=None``),
@@ -178,6 +179,11 @@ class VectorLakeDb(VectorDb):
                     approx_shards=self.approx_shards,
                     **self.lake_options,
                 )
+                if self.lake_options.get("n_probes") is None:
+                    # Exact search by default: question-to-passage similarities
+                    # are low (cosine ~0.3-0.6), where LSH routing misses ~20%
+                    # of matches. Pass n_probes=... for approximate search.
+                    self._client.n_probes = self._client.num_shards
             return self._client
 
     def create(self) -> None:

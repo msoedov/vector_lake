@@ -277,3 +277,50 @@ class TestRowOperations:
         db, X = self._lake(tmp_path, n=10)
         with pytest.raises(TypeError):
             db.query(X[0], where=["nope"])
+
+
+def test_sparse_lake_returns_k_rows_when_it_has_them(tmp_path):
+    from vector_lake import VectorLake
+
+    X = _clustered(5, 16, seed=3)
+    db = VectorLake(location=str(tmp_path), dimension=16, approx_shards=64, n_probes=1)
+    for i, x in enumerate(X):
+        db.add(x, metadata={"i": i})
+    assert len(db.query(X[0], n_results=10)) == 5
+    assert db.query(X[0], n_results=1)[0]["metadata"]["i"] == 0
+
+
+def test_reads_legacy_gzip_shards(tmp_path):
+    from vector_lake import VectorLake
+
+    X = _clustered(50, 8, seed=4)
+    db = VectorLake(location=str(tmp_path), dimension=8, approx_shards=1)
+    for i, x in enumerate(X):
+        db.add(x, metadata={"i": i})
+    db.persist()
+    shard = next(tmp_path.glob("*.parquet"))
+    import pandas as pd
+
+    pd.read_parquet(shard).to_parquet(
+        shard, compression="gzip"
+    )  # as written by <=0.0.5
+    db = VectorLake(location=str(tmp_path), dimension=8, approx_shards=1)
+    db.add(X[0], metadata={"i": "new"})
+    db.persist()
+    db = VectorLake(location=str(tmp_path), dimension=8, approx_shards=1)
+    assert len(list(db.rows())) == 51
+
+
+@pytest.mark.parametrize("approx_shards", [1, 2])
+def test_rows_after_reopen_loads_every_shard(tmp_path, approx_shards):
+    from vector_lake import VectorLake
+
+    X = _clustered(20, 8, seed=5)
+    db = VectorLake(location=str(tmp_path), dimension=8, approx_shards=approx_shards)
+    for i, x in enumerate(X):
+        db.add(x, metadata={"i": i})
+    db.persist()
+    db = VectorLake(location=str(tmp_path), dimension=8, approx_shards=approx_shards)
+    for bucket in db.buckets[1:]:
+        bucket._lazy_load()  # leave exactly one shard unloaded
+    assert len(list(db.rows())) == 20

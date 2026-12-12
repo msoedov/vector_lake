@@ -222,3 +222,30 @@ def test_with_agno_knowledge(tmp_path):
     results = knowledge.search("Llamas live in the Andes.", max_results=1)
     assert results and "Llamas" in results[0].content
     assert results[0].meta_data.get("topic") == "animals"
+
+
+def test_search_is_exact_by_default(tmp_path):
+    # Low-similarity matches (typical for question -> passage) must not be lost to LSH routing.
+    rng = np.random.default_rng(0)
+
+    class Fixed(FakeEmbedder):
+        table = {}
+
+        def get_embedding(self, text):
+            return self.table[text]
+
+    q = rng.normal(size=DIM)
+    q /= np.linalg.norm(q)
+    texts = []
+    for i in range(200):
+        r = rng.normal(size=DIM)
+        r -= (r @ q) * q
+        r /= np.linalg.norm(r)
+        c = 0.35 if i == 0 else rng.uniform(-0.2, 0.25)
+        Fixed.table[f"t{i}"] = list(c * q + np.sqrt(1 - c * c) * r)
+        texts.append(f"t{i}")
+    Fixed.table["q"] = list(q)
+    db = VectorLakeDb(location=str(tmp_path), embedder=Fixed(), approx_shards=64)
+    db.insert("h", [Document(content=t) for t in texts])
+    assert db.search("q", limit=1)[0].content == "t0"
+    assert db.client.n_probes == db.client.num_shards

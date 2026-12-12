@@ -78,8 +78,12 @@ def test_query_size_fuzzing(vector, k, size):
 def test_query_empty(vector):
     vector = np.array(vector)
     index = index_factory(
-        location="/tmp/cosine/empty", dimension=5, approx_shards=243, size=0
+        location="/tmp/cosine/empty",
+        dimension=5,
+        approx_shards=243,
+        size=0,
     )
+    index.delete_local()  # the location is shared: drop leftovers of earlier runs
     closest_vectors = index.query(vector, 4)
     assert len(closest_vectors) == 0
     index.delete_local()

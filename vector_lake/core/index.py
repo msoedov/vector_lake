@@ -298,10 +298,20 @@ class LazyBucket(BaseModel):
         if self.loaded:
             return
 
-        if os.path.exists(self.frame_location):
-            self.frame = pd.read_parquet(self.frame_location)
-        else:
+        if not os.path.exists(self.frame_location):
+            # Empty shard: skip the DataFrame round-trip (queries on sparse
+            # lakes may open many of these).
             self.frame = pd.DataFrame(columns=self.frame_schema)
+            self.attrs = {}
+            self.vectors = []
+            self.dirty_rows = []
+            self._synced_rows = 0
+            self._matrix = None
+            self.hnsw = None
+            self._rewrite = False
+            self.loaded = True
+            return
+        self.frame = pd.read_parquet(self.frame_location)
         self.attrs = dict(self.frame.attrs)
         if list(self.frame.columns) != self.frame_schema:
             raise ValueError(f"Invalid frame_schema {self.frame.columns=}")
@@ -472,7 +482,7 @@ class LazyBucket(BaseModel):
         }
 
         os.makedirs(self.db_location, exist_ok=True)
-        self.frame.to_parquet(self.frame_location, compression="gzip")
+        self.frame.to_parquet(self.frame_location, compression="zstd")
         self._synced_rows = len(self.dirty_rows)
         self._rewrite = False
         self.dirty = False
@@ -759,7 +769,9 @@ class Index(BaseModel):
     @staticmethod
     def _load_all(shards):
         unloaded = [s for s in shards if not s.loaded]
-        if len(unloaded) > 1:
+        if len(unloaded) == 1:
+            unloaded[0]._lazy_load()
+        elif unloaded:
             # Loading is I/O bound (S3 downloads, parquet reads): do it in parallel.
             with ThreadPoolExecutor(min(MAX_PARALLEL_LOADS, len(unloaded))) as pool:
                 list(pool.map(lambda s: s._lazy_load(), unloaded))
@@ -768,9 +780,10 @@ class Index(BaseModel):
     def _search(self, vector, k: int = 4, num_probes: int | None = None, where=None):
         """Return ``(vectors, rows, distances)`` for the ``k`` nearest rows.
 
-        With ``where``, only rows matching it are returned; if the probed
-        shards hold fewer than ``k`` matches, the remaining shards are searched
-        too, so a selective filter still finds its rows.
+        With ``where``, only rows matching it are returned. If the probed
+        shards hold fewer than ``k`` (matching) rows, further shards are
+        searched, most promising first, so a sparse lake or a selective filter
+        still returns ``k`` rows when it has them.
         """
         results = []
         computed_distances = []
@@ -779,11 +792,21 @@ class Index(BaseModel):
         where = _as_predicate(where)
         shards = list(self.adjacent_routing(vector, num_probes=num_probes))
         batches = [shards]
-        if where is not None and len(shards) < len(self.buckets):
+        if len(shards) < len(self.buckets):
             seen = {id(s) for s in shards}
-            batches.append([b for b in self.buckets if id(b) not in seen])
-        for batch in batches:
-            if where is not None and len(rows) >= k:
+            rest = [
+                b
+                for b in self.adjacent_routing(vector, num_probes=len(self.buckets))
+                if id(b) not in seen
+            ]
+            # Grow geometrically so a nearly-full result costs few extra loads.
+            step = max(1, len(shards))
+            while rest:
+                batches.append(rest[:step])
+                rest = rest[step:]
+                step *= 2
+        for i, batch in enumerate(batches):
+            if i and len(rows) >= k:
                 break
             self._load_all(batch)
             for shard in batch:

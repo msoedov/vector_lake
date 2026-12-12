@@ -58,3 +58,49 @@ def test_ids_and_persistence(tmp_path):
     assert ids == ["id-a", "id-b"]
     reopened = VectorLakeStore(location=str(tmp_path), embedding=emb)
     assert reopened.similarity_search("b", k=1)[0].id == "id-b"
+
+
+def test_search_is_exact_by_default(tmp_path):
+    store = VectorLakeStore(
+        location=str(tmp_path),
+        embedding=DeterministicFakeEmbedding(size=8),
+        approx_shards=64,
+    )
+    assert store.client.n_probes == store.client.num_shards
+    approx = VectorLakeStore(
+        location=str(tmp_path),
+        embedding=DeterministicFakeEmbedding(size=8),
+        approx_shards=64,
+        n_probes=4,
+    )
+    assert approx.client.n_probes == 4
+
+
+def test_filter(store):
+    assert [
+        d.metadata["n"] for d in store.similarity_search(TEXTS[0], k=4, filter={"n": 2})
+    ] == [2]
+    found = store.similarity_search(TEXTS[0], k=4, filter=lambda m: m["n"] >= 2)
+    assert {d.metadata["n"] for d in found} == {2, 3}
+    pairs = store.similarity_search_with_score(TEXTS[0], k=4, filter={"n": 1})
+    assert [d.metadata["n"] for d, _ in pairs] == [1]
+    assert [
+        d.metadata["n"]
+        for d in store.max_marginal_relevance_search(TEXTS[0], k=2, filter={"n": 3})
+    ] == [3]
+
+
+def test_delete_and_get_by_ids(store, tmp_path):
+    ids = store.add_texts(["temporary"], ids=["tmp-1"])
+    assert ids == ["tmp-1"]
+    assert [d.page_content for d in store.get_by_ids(["tmp-1", "missing"])] == [
+        "temporary"
+    ]
+    assert store.delete(["tmp-1"]) is True
+    assert store.delete(["tmp-1"]) is False
+    assert store.get_by_ids(["tmp-1"]) == []
+    reopened = VectorLakeStore(
+        location=str(tmp_path), embedding=DeterministicFakeEmbedding(size=32)
+    )
+    assert reopened.get_by_ids(["tmp-1"]) == []
+    assert len(reopened.similarity_search("x", k=10)) == len(TEXTS)
